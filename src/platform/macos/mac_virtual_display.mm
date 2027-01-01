@@ -7,15 +7,18 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mach-o/dyld.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <string>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 extern char** environ;
@@ -23,17 +26,24 @@ extern char** environ;
 namespace emboss {
 namespace {
 
-std::string helper_path() {
-    char path[4096];
-    uint32_t size = sizeof(path);
-    if (_NSGetExecutablePath(path, &size) != 0) return {};
-    char resolved[4096];
-    if (realpath(path, resolved)) return resolved;
-    return path;
+constexpr uint32_t kVirtualDisplaySlots = 8;
+
+std::unordered_set<uint32_t> online_virtual_serials() {
+    std::unordered_set<uint32_t> serials;
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) return serials;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (CGDisplayVendorNumber(ids[i]) == kVirtualDisplayVendorID &&
+            CGDisplayModelNumber(ids[i]) == kVirtualDisplayProductID) {
+            serials.insert(CGDisplaySerialNumber(ids[i]));
+        }
+    }
+    return serials;
 }
 
 bool run_configure_helper(uint32_t displayID, int width, int height, int scale) {
-    const std::string path = helper_path();
+    const std::string path = executable_path();
     if (path.empty()) return false;
     std::string id = std::to_string(displayID);
     std::string w = std::to_string(width);
@@ -63,21 +73,66 @@ VirtualDisplay::~VirtualDisplay() {
     destroy();
 }
 
+bool VirtualDisplay::acquire_slot(std::string& error) {
+    const std::unordered_set<uint32_t> online = online_virtual_serials();
+    const std::string dir = emboss_cache_dir();
+    bool opened_lock_file = false;
+    for (uint32_t slot = 1; slot <= kVirtualDisplaySlots; ++slot) {
+        const std::string path = dir + "/display-" + std::to_string(slot) + ".lock";
+        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) continue;
+        opened_lock_file = true;
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            continue;
+        }
+        if (online.count(slot) != 0) {
+            // A previous process released the slot but WindowServer is still tearing
+            // its display down. The lock is released by close().
+            ::close(fd);
+            continue;
+        }
+        serial_ = slot;
+        slotLockFd_ = fd;
+        return true;
+    }
+    if (!opened_lock_file) {
+        error = "could not create virtual display lock files in " + dir;
+    } else {
+        error = "all " + std::to_string(kVirtualDisplaySlots) +
+                " virtual display slots are in use; close another emboss session or "
+                "wait for its display to be removed";
+    }
+    return false;
+}
+
 bool VirtualDisplay::create(int logicalWidth, int logicalHeight, int scale,
                             std::string& error) {
+    if (!acquire_slot(error)) return false;
+    if (!create_with_serial(serial_, logicalWidth, logicalHeight, scale, error)) {
+        destroy();
+        return false;
+    }
+    return true;
+}
+
+bool VirtualDisplay::create_with_serial(uint32_t serial, int logicalWidth, int logicalHeight,
+                                        int scale, std::string& error) {
     scale_ = scale;
+    serial_ = serial;
     CGVirtualDisplayDescriptor* descriptor = [CGVirtualDisplayDescriptor new];
     descriptor.queue = dispatch_queue_create("emboss.virtual-display", DISPATCH_QUEUE_SERIAL);
     descriptor.name = @"Emboss Pane";
     descriptor.maxPixelsWide = 15360;
     descriptor.maxPixelsHigh = 8640;
     descriptor.sizeInMillimeters = CGSizeMake(600, 340);
-    descriptor.serialNum = 1;
-    descriptor.productID = 0x7466;
-    descriptor.vendorID = 0x3758;
+    descriptor.serialNum = serial;
+    descriptor.productID = kVirtualDisplayProductID;
+    descriptor.vendorID = kVirtualDisplayVendorID;
     display_ = [[CGVirtualDisplay alloc] initWithDescriptor:descriptor];
     if (!display_) {
         error = "could not create the virtual display";
+        destroy();
         return false;
     }
     displayID_ = display_.displayID;
@@ -135,6 +190,11 @@ void VirtualDisplay::destroy() {
     displayID_ = 0;
     logicalWidth_ = 0;
     logicalHeight_ = 0;
+    if (slotLockFd_ >= 0) {
+        ::close(slotLockFd_);
+        slotLockFd_ = -1;
+    }
+    serial_ = 0;
 }
 
 bool VirtualDisplay::valid() const {

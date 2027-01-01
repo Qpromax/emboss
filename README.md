@@ -2,15 +2,16 @@
 
 在当前终端 pane 里运行一个原生 macOS 应用。
 
-emboss 把一个普通应用窗口放进本 pane 私有的隐形虚拟显示器，再用 kitty
-graphics 协议把窗口的像素流画进终端。应用本身不被修改，也不是桌面镜像：
-终端里看到的就是这个应用。
+emboss 把一个普通应用窗口放进一块每用户共享的隐形虚拟显示器，再按应用
+过滤出本会话自己的窗口，用 kitty graphics 协议把像素流画进终端。应用本身
+不被修改，也不是桌面镜像：终端里看到的就是这个应用。
 
 当前目标平台只有 macOS，核心与平台层分开，Wayland 后端只保留了接口和空实现。
 
 ## 当前能力
 
-- 每个 pane 一个按 pane 大小创建的 `CGVirtualDisplay`
+- 多个实例默认共用一块共享虚拟显示器（按 scale 分组）；共享服务不可用或
+  pane 尺寸超出共享显示器时，回退到每实例独立显示器（最多 8 个槽位）
 - 用 Accessibility 把目标应用窗口固定到 pane 区域
 - 可调整大小的窗口铺满 pane；固定尺寸窗口（如 Calculator）保持原尺寸居中
 - ScreenCaptureKit 只捕获该区域，并读取 `SCStreamFrameInfo.dirtyRects` 作为脏区
@@ -21,7 +22,8 @@ graphics 协议把窗口的像素流画进终端。应用本身不被修改，�
 - 支持 Chrome 等单实例应用把启动请求移交给已有进程：按 bundle id 接管这次启动
   新建的窗口；退出时只关闭该窗口，不终止已有进程。Chromium 系浏览器无参数
   启动时会自动附加 `--new-window`
-- 改变终端大小时同步重配虚拟显示器、应用窗口和捕获流
+- 改变终端大小时同步调整应用窗口和捕获流；共享模式不需要重建显示器，
+  回退模式会重配独立显示器
 - 退出、错误、信号都会恢复终端状态
 
 ## 构建
@@ -107,11 +109,19 @@ emboss 把一次运行看成“一个终端 pane 托管一个应用窗口的会�
 
 ### 2. 隐形虚拟显示器与窗口
 
-- macOS 后端用 `CGVirtualDisplay` 创建一块只属于本 pane 的显示器：
-  逻辑尺寸等于 pane 的 point 尺寸加顶部留白，Retina 时开启 hiDPI，
-  刷新率 60Hz；尺寸有 API 要求的最小值。
+- 一个按用户运行的轻量守护进程 `--display-daemon` 持有共享的 `CGVirtualDisplay`：
+  逻辑尺寸取宿主最大物理屏幕的尺寸、高度加顶部留白，按请求的 scale 分组
+  （通常只有一块），Retina 时开启 hiDPI，刷新率 60Hz。
+- 各会话通过 Unix socket 向 daemon 租用显示器，只获取 display id 和 bounds；
+  daemon 在所有会话退出后保留显示器一段空闲时间再回收，避免反复创建。
 - 显示模式在独立子进程（`--configure-display`）里配置和摆放，避免
   CoreGraphics 对进程内显示模式列表的缓存问题。
+- 共享显示器模式下，所有会话的应用窗口都放在显示器左上角的同一原点（按各自
+  pane 尺寸摆放，允许重叠），每个会话用 ScreenCaptureKit 的
+  `includingApplications` 过滤器只抓取自己的应用窗口。
+- 回退路径仍使用 `~/Library/Caches/emboss/display-<1..8>.lock` 文件锁分配
+  独立 `serialNum`；共享 daemon 使用独立 serial 9/10，并在旧显示器尚未被
+  WindowServer 移除时重试创建。
 - 应用启动前记录已有窗口。启动后优先匹配新窗口；Chrome 等单实例应用把请求
   移交给已有进程时，按 bundle id 找到真正的新窗口并接管。
 - 通过 Accessibility 查找对应 AX 窗口，移动并尝试缩放到 pane：
@@ -120,15 +130,16 @@ emboss 把一次运行看成“一个终端 pane 托管一个应用窗口的会�
 
 ### 3. 捕获、调度与增量出图
 
-- ScreenCaptureKit 捕获隐形显示器上 pane 对应的矩形区域，排除该显示器上的
-  其他窗口；只读取 `dirtyRects` 作为候选变化区。
+- ScreenCaptureKit 捕获隐形显示器上 pane 对应的矩形区域；在共享显示器上
+  通过 `includingApplications` 只保留目标应用的窗口，因此其他会话重叠在
+  同一位置的窗口不会混入画面。只读取 `dirtyRects` 作为候选变化区。
 - 捕获回调把 BGRA 转成紧凑的 RGBA8，放入帧池。帧保存到邮箱时只保留最新一帧：
   渲染跟不上时直接丢掉旧帧，不积压队列。
 - `KittyPresenter` 把画面切成约 128×128 像素、和终端 cell 对齐的 tile，
   每个 tile 有稳定的 kitty image id，并保存上一帧的 tile 像素。
 - 每帧只检查与 dirty rect 相交的 tile，再逐行比较；只有真的发生变化的 tile
   才重新发送。首帧和 resize 才会整屏发送。resize 时会删除旧图像、
-  重建 tile 网格，并重配虚拟显示器、窗口和捕获流。
+  重建 tile 网格，并重配窗口和捕获流；共享显示器模式不需要重建显示器。
 - 变化的 tile 先按正确的帧行跨度复制进连续 tile 缓存，再编码；整帧的
   kitty 转义序列拼进一个复用缓冲区，最后用一次写入送到终端，并用 kitty
   synchronized output（`?2026`）包住整次更新。
@@ -148,7 +159,8 @@ emboss 把一次运行看成“一个终端 pane 托管一个应用窗口的会�
 
 ### 性能设计
 
-- 虚拟显示器按 pane 像素大小创建，而不是按宿主整块屏幕；默认 60Hz。
+- 共享虚拟显示器尺寸约等于最大 pane 所需的最大宿主屏幕逻辑尺寸，而不是
+  各 pane 面积之和；默认 60Hz。
 - 捕获流 `queueDepth = 3`；发送到核心的邮箱只保留最新帧。
 - **帧缓冲池**：捕获线程不会每帧 `malloc` 或清零几十 MB；同一尺寸的
   帧缓冲从 `FrameBufferPool` 获取，最后一个引用释放后自动归还。
@@ -162,7 +174,7 @@ emboss 把一次运行看成“一个终端 pane 托管一个应用窗口的会�
 - BGRA→RGBA 转换在 ARM64 上用 NEON；捕获帧使用 sRGB、固定队列。
 - 默认不开启日志；`EMBOSS_LOG` 设置时只记录窗口/捕获/帧统计等调试信息，
   不写终端。
-- 仅捕获 pane 对应区域并排除该显示器上的其他窗口。
+- 仅捕获 pane 对应区域，并且只包含本会话的目标应用窗口。
 
 ### 目录
 
@@ -179,6 +191,7 @@ src/core/log.*           可选的 EMBOSS_LOG 文件日志
 src/platform/factory.cpp 编译期后端选择
 src/platform/macos/mac_session.mm           macOS 会话、窗口/AX、输入注入
 src/platform/macos/mac_capture.*            ScreenCaptureKit 捕获与帧转换
+src/platform/macos/mac_shared_display.*     共享显示器 daemon、Unix socket 租约
 src/platform/macos/mac_virtual_display.*    隐形虚拟显示器与模式配置子进程
 src/platform/macos/mac_private.*            SkyLight/私有 API 动态解析
 src/platform/macos/mac_util.hpp             macOS 侧小工具与完成回调等待
@@ -188,7 +201,10 @@ src/platform/wayland/    空后端（返回“未实现”）
 
 ## 已知限制
 
-- 一个 pane 只管理一个应用窗口；不跟踪应用的其他窗口、sheet、Open/Save 面板
+- 一个 pane 只管理一个应用窗口；不跟踪应用的其他窗口、sheet。共享显示器
+  模式下由独立进程拥有的 Open/Save 对话框暂不包含在捕获中
+- 共享显示器模式按“应用”过滤窗口；同一个应用同时开多个 emboss 会话时，
+  过滤器无法区分该应用的不同窗口，可能互相串窗；目前建议同一应用只占一个 pane
 - 单实例应用如果只是把已有窗口提到前台、没有新建窗口，emboss 无法接管它；
   可尝试传入能让它新建窗口的参数
 - 固定尺寸窗口不放大，保持原始大小居中；大于 pane 的固定窗口当前可能被裁切
@@ -197,8 +213,10 @@ src/platform/wayland/    空后端（返回“未实现”）
 - 输入法走终端送来的文本（适用性取决于应用）；需要物理键码的输入法暂不保证
 - 键码按 US/ANSI 布局映射；非美式键盘布局尚未适配
 - 没有剪贴板、拖拽、多 pane、detach/reattach、会话恢复
+- Finder 等常驻系统应用不支持普通启动路径（当前未特殊处理）
 - 默认使用主显示器的 scale；终端位于不同缩放比例的外接显示器时未适配
-- 每个 pane 新建一个虚拟显示器，尚未做跨 pane 的 warm pool（ColorSync 开销）
+- 虚拟显示器按 scale 分组共享；回退到独立显示器时固定使用 8 个身份槽位，
+  ColorSync 配置数量有界
 - 依赖 `CGVirtualDisplay`、`SLEventPostToPid` 等 macOS 私有 API，系统升级可能失效
 
 这些限制是下一阶段的工作，不是接口之外的隐含功能。
