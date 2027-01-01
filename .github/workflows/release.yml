@@ -16,9 +16,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
-          - os: macos-13          # x86_64
-            target: macos-x86_64
-          - os: macos-14          # arm64
+          - os: macos-15
             target: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -28,13 +26,12 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build -j
+        run: cmake --build build --parallel $(sysctl -n hw.ncpu 2>/dev/null || nproc)
 
       - name: Package
         run: |
           mkdir -p dist
-          tar -czf "dist/emboss-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            -C build emboss
+          tar -czf "dist/emboss-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C build emboss
 
       - uses: actions/upload-artifact@v4
         with:
@@ -53,6 +50,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
+          ls -la
           sha256sum *.tar.gz > checksums.txt
 
       - name: Publish release
