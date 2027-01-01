@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 #include "platform/macos/mac_capture.hpp"
 #include "platform/macos/mac_private.hpp"
+#include "platform/macos/mac_shared_display.hpp"
 #include "platform/macos/mac_util.hpp"
 #include "platform/macos/mac_virtual_display.hpp"
 
@@ -489,7 +490,7 @@ public:
     void set_viewport(Viewport viewport) override {
         if (viewport.width <= 0 || viewport.height <= 0) return;
         viewport_ = viewport;
-        if (!running_ || stopping_ || !display_.valid()) return;
+        if (!running_ || stopping_ || !has_display()) return;
         std::string error;
         if (!resize_session(error)) {
             if (callbacks_.on_error) callbacks_.on_error(std::move(error));
@@ -542,25 +543,65 @@ public:
             CFRelease(axApp_);
             axApp_ = nullptr;
         }
+        if (sharedDisplay_) {
+            sharedDisplay_->release();
+            sharedDisplay_.reset();
+        }
+        useSharedDisplay_ = false;
         display_.destroy();
         running_ = false;
     }
 
 private:
+    bool has_display() const {
+        return useSharedDisplay_ ? (sharedDisplay_ && sharedDisplay_->valid()) : display_.valid();
+    }
+
+    uint32_t current_display_id() const {
+        if (useSharedDisplay_) return sharedDisplay_ ? sharedDisplay_->display_id() : 0;
+        return display_.display_id();
+    }
+
+    CGRect current_display_bounds() const {
+        if (useSharedDisplay_) {
+            return sharedDisplay_ ? mac::display_bounds(sharedDisplay_->display_id()) : CGRectZero;
+        }
+        return display_.bounds();
+    }
+
     bool create_display(const std::string&, std::string& error) {
-        // CGVirtualDisplay rejects (or refuses to configure) modes smaller than
-        // 800x600 logical at 2x and 320x240 at 1x on current macOS builds.
+        const int paneW = int(std::ceil(double(viewport_.width) / scale_));
+        const int paneH = int(std::ceil(double(viewport_.height) / scale_));
+
+        std::string sharedError;
+        auto shared = std::make_unique<SharedDisplayClient>();
+        if (shared->acquire(scale_, paneW, paneH, sharedError)) {
+            sharedDisplay_ = std::move(shared);
+            useSharedDisplay_ = true;
+            const CGRect bounds = current_display_bounds();
+            log_line("shared display ready id=%u panePoints=%dx%d displayBounds=%.0f,%.0f "
+                     "%.0fx%.0f",
+                     current_display_id(), paneW, paneH, bounds.origin.x, bounds.origin.y,
+                     bounds.size.width, bounds.size.height);
+            return true;
+        }
+        log_line("shared display unavailable (%s); falling back to a dedicated display",
+                 sharedError.c_str());
+
+        // Dedicated fallback: used when the shared service is unavailable or the
+        // pane is larger than the shared display. CGVirtualDisplay rejects modes
+        // smaller than 800x600 logical at 2x and 320x240 at 1x.
         const int minW = scale_ == 2 ? 800 : 320;
         const int minH = scale_ == 2 ? 600 : 240;
-        const int displayW =
-            std::max(int(std::ceil(double(viewport_.width) / scale_)), minW);
-        const int displayH =
-            std::max(int(std::ceil(double(viewport_.height) / scale_)) + kTopPad, minH);
+        const int displayW = std::max(paneW, minW);
+        const int displayH = std::max(paneH + kTopPad, minH);
         if (!display_.create(displayW, displayH, scale_, error)) return false;
+        sharedDisplay_.reset();
+        useSharedDisplay_ = false;
         const CGRect bounds = display_.bounds();
-        log_line("display ready id=%u panePoints=%.0fx%.0f displayBounds=%.0f,%.0f %.0fx%.0f",
-                 display_.display_id(), double(viewport_.width) / scale_,
-                 double(viewport_.height) / scale_, bounds.origin.x, bounds.origin.y,
+        log_line("dedicated display ready id=%u panePoints=%dx%d displayBounds=%.0f,%.0f "
+                 "%.0fx%.0f",
+                 display_.display_id(), paneW, paneH, bounds.origin.x, bounds.origin.y,
                  bounds.size.width, bounds.size.height);
         return true;
     }
@@ -707,7 +748,7 @@ private:
                       std::string& error) const {
         const double paneW = double(viewport_.width) / scale_;
         const double paneH = double(viewport_.height) / scale_;
-        const CGRect displayBounds = display_.bounds();
+        const CGRect displayBounds = current_display_bounds();
         if (displayBounds.size.width <= 0 || displayBounds.size.height <= 0) {
             error = "the virtual display has no usable bounds";
             return false;
@@ -776,7 +817,7 @@ private:
     }
 
     void update_capture_geometry() {
-        const CGRect displayBounds = display_.bounds();
+        const CGRect displayBounds = current_display_bounds();
         const double paneW = double(viewport_.width) / scale_;
         const double paneH = double(viewport_.height) / scale_;
         captureOriginGlobal_ =
@@ -884,7 +925,7 @@ private:
         }
         SCDisplay* targetDisplay = nil;
         for (SCDisplay* display in content.displays) {
-            if (display.displayID == display_.display_id()) {
+            if (display.displayID == current_display_id()) {
                 targetDisplay = display;
                 break;
             }
@@ -893,31 +934,40 @@ private:
             error = "ScreenCaptureKit did not expose the virtual display";
             return false;
         }
-        // Exclude everything on the private display except this app and system
-        // open/save panels, so the Dock, menu bar and wallpaper never leak into the pane.
-        NSMutableArray<SCWindow*>* excluded = [NSMutableArray array];
-        const CGRect displayFrame = targetDisplay.frame;
-        for (SCWindow* window in content.windows) {
-            if (![window isOnScreen]) continue;
-            SCRunningApplication* owner = window.owningApplication;
-            if (!owner) continue;
-            if (owner.processID == pid_) continue;
-            if ([owner.applicationName isEqualToString:@"Open and Save Panel Service"]) continue;
-            const CGRect windowFrame = window.frame;
-            if (CGRectContainsPoint(displayFrame,
-                                    CGPointMake(CGRectGetMidX(windowFrame),
-                                                CGRectGetMidY(windowFrame)))) {
-                [excluded addObject:window];
+        // Allow-list only this session's application. On the shared display several
+        // apps' windows overlap at the same origin; including only our own windows
+        // gives each session its own view without a region allocator.
+        NSMutableArray<SCRunningApplication*>* included = [NSMutableArray array];
+        SCRunningApplication* targetApp = nil;
+        for (SCRunningApplication* application in content.applications) {
+            if (application.processID == pid_) {
+                targetApp = application;
+                [included addObject:application];
+            } else if (!useSharedDisplay_ &&
+                       ([application.applicationName
+                            isEqualToString:@"Open and Save Panel Service"] ||
+                        [application.bundleIdentifier
+                            isEqualToString:@"com.apple.appkit.xpc.openAndSavePanelService"])) {
+                // On a dedicated display only this app exists, so system panels are
+                // safe to include. On the shared display they cannot be attributed
+                // to one session and are left out.
+                [included addObject:application];
             }
         }
+        if (!targetApp) {
+            error = "ScreenCaptureKit did not expose the target application";
+            return false;
+        }
         SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
-                                                          excludingWindows:excluded];
+                                                      includingApplications:included
+                                                         exceptingWindows:@[]];
         const CGRect rect = capture_rect();
         log_line("capture start display=%u sourceRect=%.1f,%.1f %.1fx%.1f output=%dx%d "
-                 "excluded=%lu fps=%d",
-                 display_.display_id(), rect.origin.x, rect.origin.y, rect.size.width,
+                 "includedApps=%lu mode=%s fps=%d",
+                 current_display_id(), rect.origin.x, rect.origin.y, rect.size.width,
                  rect.size.height, viewport_.width, viewport_.height,
-                 (unsigned long)excluded.count, kRefreshHz);
+                 (unsigned long)included.count, useSharedDisplay_ ? "shared" : "dedicated",
+                 kRefreshHz);
         auto frameCallback = [this](Frame&& frame) {
             if (!stopping_ && callbacks_.on_frame) callbacks_.on_frame(std::move(frame));
         };
@@ -952,19 +1002,30 @@ private:
     }
 
     bool resize_session(std::string& error) {
-        const int minW = scale_ == 2 ? 800 : 320;
-        const int minH = scale_ == 2 ? 600 : 240;
-        const int displayW =
-            std::max(int(std::ceil(double(viewport_.width) / scale_)), minW);
-        const int displayH =
-            std::max(int(std::ceil(double(viewport_.height) / scale_)) + kTopPad, minH);
-        if (!display_.reconfigure(displayW, displayH, scale_)) {
-            error = "could not resize the virtual display";
-            return false;
-        }
         if (!axWindow_) {
             error = "there is no application window to resize";
             return false;
+        }
+        if (useSharedDisplay_) {
+            const CGRect displayBounds = current_display_bounds();
+            const double neededWidth = std::ceil(double(viewport_.width) / scale_);
+            const double neededHeight = std::ceil(double(viewport_.height) / scale_) + kTopPad;
+            if (neededWidth > displayBounds.size.width + 1 ||
+                neededHeight > displayBounds.size.height + 1) {
+                error = "terminal pane is larger than the shared virtual display";
+                return false;
+            }
+        } else {
+            const int minW = scale_ == 2 ? 800 : 320;
+            const int minH = scale_ == 2 ? 600 : 240;
+            const int displayW =
+                std::max(int(std::ceil(double(viewport_.width) / scale_)), minW);
+            const int displayH =
+                std::max(int(std::ceil(double(viewport_.height) / scale_)) + kTopPad, minH);
+            if (!display_.reconfigure(displayW, displayH, scale_)) {
+                error = "could not resize the virtual display";
+                return false;
+            }
         }
         CGRect actual = CGRectZero;
         std::string placementError;
@@ -995,6 +1056,13 @@ private:
         while (!stopping_) {
             usleep(250 * 1000);
             if (stopping_) break;
+            if (useSharedDisplay_ && current_display_bounds().size.width <= 0) {
+                log_line("shared display disappeared");
+                if (callbacks_.on_error) {
+                    callbacks_.on_error("the shared virtual display disappeared");
+                }
+                break;
+            }
             bool terminated = false;
             @autoreleasepool {
                 terminated = app_ && app_.terminated;
@@ -1140,6 +1208,8 @@ private:
     AppSpec spec_;
     SessionCallbacks callbacks_;
     VirtualDisplay display_;
+    std::unique_ptr<SharedDisplayClient> sharedDisplay_;
+    bool useSharedDisplay_ = false;
     Viewport viewport_;
     int scale_ = 1;
     NSRunningApplication* app_ = nil;

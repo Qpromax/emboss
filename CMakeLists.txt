@@ -45,6 +45,7 @@ if(APPLE)
   target_sources(emboss PRIVATE
     src/platform/macos/mac_private.mm
     src/platform/macos/mac_capture.mm
+    src/platform/macos/mac_shared_display.mm
     src/platform/macos/mac_virtual_display.mm
     src/platform/macos/mac_session.mm
   )

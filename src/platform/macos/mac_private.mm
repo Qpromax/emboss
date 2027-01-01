@@ -2,6 +2,8 @@
 
 #include "emboss/backend.hpp"
 
+#include "platform/macos/mac_shared_display.hpp"
+
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
@@ -251,6 +253,9 @@ bool configure_display_mode(uint32_t displayID, int width, int height, int scale
 }  // namespace
 
 int platform_helper_main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--display-daemon") == 0) {
+        return mac::run_display_daemon();
+    }
     if (argc != 7 || std::strcmp(argv[1], "--configure-display") != 0) return -1;
     const uint32_t displayID = uint32_t(std::strtoul(argv[2], nullptr, 10));
     const int width = std::atoi(argv[3]);

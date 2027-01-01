@@ -21,6 +21,10 @@ public:
     VirtualDisplay& operator=(const VirtualDisplay&) = delete;
 
     bool create(int logicalWidth, int logicalHeight, int scale, std::string& error);
+    // Creates a display with an explicit serial and without taking a file-locked
+    // per-session slot. Used by the shared-display daemon.
+    bool create_with_serial(uint32_t serial, int logicalWidth, int logicalHeight, int scale,
+                            std::string& error);
     bool reconfigure(int logicalWidth, int logicalHeight, int scale);
     void destroy();
 
@@ -31,6 +35,7 @@ public:
     CGRect bounds() const;
 
 private:
+    bool acquire_slot(std::string& error);
     bool apply_mode(int logicalWidth, int logicalHeight, int scale);
     bool wait_bounds() const;
 
@@ -39,6 +44,8 @@ private:
     int logicalWidth_ = 0;
     int logicalHeight_ = 0;
     int scale_ = 1;
+    uint32_t serial_ = 0;
+    int slotLockFd_ = -1;
 };
 
 }  // namespace emboss
