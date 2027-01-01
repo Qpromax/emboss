@@ -798,6 +798,7 @@ private:
         }
         CGRect actual = CGRectZero;
         bool onDisplay = false;
+        bool atTarget = false;
         for (int i = 0; i < 40; ++i) {
             actual = mac::window_bounds(windowID);
             onDisplay =
@@ -805,7 +806,9 @@ private:
                 actual.origin.y >= displayBounds.origin.y - 2 &&
                 actual.origin.x < displayBounds.origin.x + displayBounds.size.width &&
                 actual.origin.y < displayBounds.origin.y + displayBounds.size.height;
-            if (onDisplay) break;
+            atTarget = onDisplay && std::abs(actual.origin.x - x) <= 2.0 &&
+                       std::abs(actual.origin.y - y) <= 2.0;
+            if (atTarget) break;
             usleep(15 * 1000);
         }
         if (!onDisplay) {
@@ -814,6 +817,30 @@ private:
         }
         actualOut = actual;
         return true;
+    }
+
+    // The window is supposed to stay exactly at windowFrame_. Synthetic mouse events
+    // can still start an AppKit window drag on the title bar or a resize on an edge.
+    // Undo that after every pointer event so the window cannot escape the pane.
+    void enforce_window_frame() {
+        if (!axWindow_ || windowID_ == 0) return;
+        const CGRect actual = mac::window_bounds(windowID_);
+        if (actual.size.width <= 0 || actual.size.height <= 0) return;
+        constexpr double eps = 1.5;
+        const bool moved = std::abs(actual.origin.x - windowFrame_.origin.x) > eps ||
+                           std::abs(actual.origin.y - windowFrame_.origin.y) > eps;
+        const bool resized = std::abs(actual.size.width - windowFrame_.size.width) > eps ||
+                             std::abs(actual.size.height - windowFrame_.size.height) > eps;
+        if (!moved && !resized) return;
+        if (resized) (void)set_ax_size(axWindow_, windowFrame_.size);
+        (void)set_ax_position(axWindow_, windowFrame_.origin);
+        if (!repin_logged_) {
+            repin_logged_ = true;
+            log_line("window escaped pane (%.0f,%.0f %.0fx%.0f); restored to %.0f,%.0f %.0fx%.0f",
+                     actual.origin.x, actual.origin.y, actual.size.width, actual.size.height,
+                     windowFrame_.origin.x, windowFrame_.origin.y, windowFrame_.size.width,
+                     windowFrame_.size.height);
+        }
     }
 
     void update_capture_geometry() {
@@ -1134,6 +1161,7 @@ private:
                 cgButton = kCGMouseButtonRight;
             }
             buttons_ |= uint8_t(1u << event.button);
+            repin_logged_ = false;
             mac::mark_active(pid_, windowID_);
         } else {
             if (event.button == 0) {
@@ -1160,6 +1188,7 @@ private:
         CFRelease(mouse);
         lastPointerX_ = event.x;
         lastPointerY_ = event.y;
+        if (event.type != Type::Move || buttons_ != 0) enforce_window_frame();
     }
 
     CGPoint frame_to_local(const PointerEvent& event) const {
@@ -1229,6 +1258,7 @@ private:
     std::atomic<bool> stopped_{false};
     bool running_ = false;
     bool adopted_ = false;
+    bool repin_logged_ = false;
     std::vector<WindowCandidate> candidates_;
     std::unordered_set<uint32_t> windowsBefore_;
     std::unordered_set<pid_t> preExistingPids_;
